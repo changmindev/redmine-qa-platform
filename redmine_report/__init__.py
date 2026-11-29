@@ -96,6 +96,10 @@ def _register_error_handlers(app: Flask) -> None:
 def create_app(**overrides) -> Flask:
     """Flask 앱을 만들어 반환한다 (테스트에서도 이 함수를 쓴다)."""
     _configure_logging()
+    if settings.demo_mode and not overrides.get("TESTING"):
+        from .services import demo
+
+        demo.install()
     app = Flask(__name__)
     app.config.update(
         JSON_SORT_KEYS=False,
@@ -123,7 +127,7 @@ def create_app(**overrides) -> Flask:
                     stamp = int((Path(app.static_folder) / filename).stat().st_mtime)
             return url_for("static", filename=filename, v=stamp)
 
-        return {"static_url": static_url}
+        return {"static_url": static_url, "demo_mode": settings.demo_mode}
 
     # 로그인 없는 로컬 도구라도, 사용자가 같은 브라우저로 연 다른 사이트가
     # 이 화면을 iframe 에 넣거나 응답 형식을 추측하게 두지 않는다.

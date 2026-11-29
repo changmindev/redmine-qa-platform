@@ -111,6 +111,9 @@ class Settings:
     # Redmine 은 UTC 로 시각을 돌려준다. 일자별 집계·경과일 계산은 이 표시 시간대 기준.
     display_timezone: str = field(default_factory=lambda: _env("DISPLAY_TIMEZONE", "Asia/Seoul"))
 
+    # Redmine 서버·Claude 없이 예시 데이터로 띄운다(python app.py --demo). services/demo.py 참고.
+    demo_mode: bool = field(default_factory=lambda: _env_bool("DEMO_MODE", False))
+
     host: str = field(default_factory=lambda: _env("HOST", "127.0.0.1"))
     port: int = field(default_factory=lambda: _env_int("PORT", 5000))
     debug: bool = field(default_factory=lambda: _env_bool("FLASK_DEBUG", False))
