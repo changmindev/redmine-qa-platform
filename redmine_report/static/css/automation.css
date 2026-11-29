@@ -59,3 +59,44 @@ tr.auto-current td { background: var(--accent-soft); }
 @media (max-width: 600px) {
   .auto-main .card-title { flex-wrap: wrap; }
 }
+
+/* 실행 판정 — 숫자보다 먼저 읽히는 한 줄 */
+.auto-verdict {
+  padding: var(--sp-3) var(--sp-4); border-radius: var(--r-md); margin-top: var(--sp-3);
+  background: var(--surface-2); border-left: 3px solid var(--border-strong); font-size: 13.5px;
+}
+.auto-verdict.is-bad  { border-left-color: var(--critical); background: var(--critical-soft); }
+.auto-verdict.is-warn { border-left-color: var(--warn);     background: var(--warn-soft); }
+.auto-verdict.is-good { border-left-color: var(--good);     background: var(--good-soft); }
+.auto-warn { margin: var(--sp-2) 0 0; padding-left: var(--sp-4); font-size: 12.5px; }
+
+.auto-field-sm { min-width: 110px; flex: 0 1 130px; }
+.auto-export { margin-left: auto; }
+.auto-acts { display: inline-flex; gap: var(--sp-1); margin-left: var(--sp-2); vertical-align: middle; }
+.auto-acts-cell { white-space: nowrap; }
+.auto-cause, .auto-defect, .auto-v { margin-left: var(--sp-1); font-size: 11px; }
+.cause-env     { background: var(--warn-soft); }
+.cause-product { background: var(--critical-soft); color: var(--critical); }
+.cause-script, .cause-unknown { background: var(--surface-2); }
+.auto-v.is-bad  { background: var(--critical-soft); color: var(--critical); }
+.auto-v.is-warn { background: var(--warn-soft); }
+.auto-v.is-good { background: var(--good-soft); }
+tr.auto-invalid td { color: var(--text-muted); }
+
+/* 결함 등록 창 — testcases.css 와 같은 모양(그 화면 스타일시트는 이 화면에서 읽지 않는다) */
+.bug-step { margin-left: var(--sp-2); font-size: 12px; font-weight: 600; color: var(--accent-text); }
+.bug-warn {
+  margin: 0 0 var(--sp-3); padding: var(--sp-2) var(--sp-3) var(--sp-2) var(--sp-6);
+  background: var(--warn-soft); border-radius: var(--r-md); font-size: 12.5px; color: var(--text);
+}
+.bug-preview {
+  border: 1px solid var(--border); border-radius: var(--r-md);
+  background: var(--surface-inset); max-height: 340px; overflow: auto;
+}
+.bug-preview-subject { padding: var(--sp-3); font-weight: 700; border-bottom: 1px solid var(--border); }
+.bug-preview-desc {
+  margin: 0; padding: var(--sp-3); font-family: inherit; font-size: 12.5px;
+  line-height: 1.65; white-space: pre-wrap; word-break: break-word;
+}
+.bug-confirm { display: flex; align-items: center; gap: var(--sp-2); margin-top: var(--sp-3); font-weight: 600; cursor: pointer; }
+.auto-target { font-weight: 700; font-size: 13px; margin-bottom: var(--sp-2); word-break: break-word; }
