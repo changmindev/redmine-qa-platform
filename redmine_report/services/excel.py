@@ -8,9 +8,11 @@ openpyxl 이 없으면 ExcelUnavailable 을 던지고 API 계층이 안내 메�
 from __future__ import annotations
 
 import io
+import re
 
 try:
     import openpyxl
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
     from openpyxl.formatting.rule import CellIsRule
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -19,6 +21,7 @@ try:
     HAS_XLSX = True
 except ImportError:
     HAS_XLSX = False
+    ILLEGAL_CHARACTERS_RE = re.compile(r"[\000-\010]|[\013-\014]|[\016-\037]")
 
 
 class ExcelUnavailable(RuntimeError):
@@ -67,8 +70,11 @@ _FORMULA_TRIGGERS = ("=", "+", "-", "@")
 
 
 def _safe(value):
-    if isinstance(value, str) and value[:1] in _FORMULA_TRIGGERS:
-        return "'" + value
+    if isinstance(value, str):
+        # 제어문자(ANSI 색 코드 등)는 xlsx 에 들어갈 수 없어 저장이 통째로 실패한다.
+        value = ILLEGAL_CHARACTERS_RE.sub("", value)
+        if value[:1] in _FORMULA_TRIGGERS:
+            return "'" + value
     return value
 
 

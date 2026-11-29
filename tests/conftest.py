@@ -41,9 +41,12 @@ def app(data_dir):
 
 @pytest.fixture()
 def client(app):
+    from redmine_report.api import testcases as tc_api
     from redmine_report.api.common import clear_all_caches
 
     clear_all_caches()
+    # 같은 내용의 미리보기는 같은 토큰이 나오므로, 테스트끼리 '이미 쓴 토큰'을 공유하지 않게 비운다
+    tc_api._USED_TOKENS.clear()
     return app.test_client()
 
 

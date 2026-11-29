@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from flask import Blueprint, jsonify, request, send_file
 
-from ..services import automation, excel
+from ..services import automation, excel, redmine
 from .common import BadRequest, json_body
 
 bp = Blueprint("automation", __name__, url_prefix="/api/auto")
@@ -79,7 +79,7 @@ def mark_invalid(run_id: str):
     """무효 표시. {"suite", "invalid": true|false|null, "reason"} — null 이면 자동 판정으로 되돌린다."""
     data = json_body()
     value = data.get("invalid")
-    if value not in (True, False, None):
+    if not (type(value) is bool or value is None):  # 1·0 은 bool 이 아니다 — 사유 검사를 건너뛰지 않게
         raise BadRequest("invalid 는 true · false · null 중 하나여야 합니다.")
     if value is True and not str(data.get("reason") or "").strip():
         raise BadRequest("무효로 표시하는 이유를 적어 주세요.")
@@ -118,11 +118,19 @@ def defect_draft():
 
 @bp.post("/links")
 def add_link():
-    """등록된 결함을 TC 에 잇는다."""
+    """등록된 결함을 TC 에 잇는다. 링크 주소는 서버가 Redmine 주소와 번호로 만든다."""
     data = json_body()
+    issue_id = data.get("issue_id")
     extras = automation.link_defect(
-        str(data.get("suite") or ""), data.get("key") or "", data.get("issue_id"), data.get("url") or ""
+        str(data.get("suite") or ""), data.get("key") or "", issue_id, redmine.issue_url(issue_id)
     )
+    return jsonify({"links": extras["links"]})
+
+
+@bp.post("/links/delete")
+def delete_link():
+    data = json_body()
+    extras = automation.unlink_defect(str(data.get("suite") or ""), data.get("key") or "")
     return jsonify({"links": extras["links"]})
 
 

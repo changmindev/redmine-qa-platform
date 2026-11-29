@@ -11,7 +11,9 @@ WebdriverIO 모두 별도 플러그인 없이 내보낸다. 도구마다 파서�
 
 from __future__ import annotations
 
+import json
 import re
+import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -20,9 +22,12 @@ from ..config import settings
 from .storage import StorageError, _read_json, _write_json_atomic
 from .timeutil import local_now_str
 
-#: 스위트 이름 허용 형식 — 폴더 이름이 되므로 경로 조작(../)을 막는다
-_SUITE_RE = re.compile(r"^[A-Za-z0-9._-]{1,60}$")
-_RUN_RE = re.compile(r"^a_[0-9]{10,16}$")
+#: 스위트 이름 허용 형식 — 폴더 이름이 되므로 경로 조작(../)을 막는다. '.'·'..' 자체도 막는다.
+_SUITE_RE = re.compile(r"(?!\.{1,2}$)[A-Za-z0-9._-]{1,60}")
+_RUN_RE = re.compile(r"a_[0-9]{10,16}")
+
+#: 스위트 부가 정보(_suite.json)는 읽고-고치고-쓰는 사이에 다른 요청이 끼면 한쪽이 사라진다.
+_EXTRAS_LOCK = threading.Lock()
 
 #: 실행 1회에 받을 최대 XML 크기. 보통 수백 KB 이며, 이보다 크면 로그가 통째로 들어온 경우다.
 MAX_XML_BYTES = 10 * 1024 * 1024
@@ -99,7 +104,7 @@ class AutomationError(StorageError):
 
 def validate_suite(suite: str) -> str:
     name = str(suite or "").strip()
-    if not _SUITE_RE.match(name):
+    if not _SUITE_RE.fullmatch(name):
         raise AutomationError("스위트 이름은 영문·숫자·. _ - 만, 60자 이내로 입력하세요.")
     return name
 
@@ -176,9 +181,11 @@ def _counts(cases: list[dict]) -> dict:
 # ── 저장 ──────────────────────────────────────────────
 
 
-def _suite_dir(suite: str) -> Path:
+def _suite_dir(suite: str, *, create: bool = False) -> Path:
+    """읽기 경로에서는 폴더를 만들지 않는다 — 조회만으로 빈 스위트가 생기지 않게."""
     directory = settings.store_dir / "auto_runs" / validate_suite(suite)
-    directory.mkdir(parents=True, exist_ok=True)
+    if create:
+        directory.mkdir(parents=True, exist_ok=True)
     return directory
 
 
@@ -204,7 +211,7 @@ def _auto_invalid(cases: list[dict], exit_code: int | None) -> str:
     judged = [c for c in cases if c["status"] in JUDGED]
     env = sum(1 for c in judged if c["status"] == "fail" and c.get("cause") == "env")
     if judged and env / len(judged) >= INVALID_ENV_RATIO:
-        return f"판정한 {len(judged)}건 중 {env}건이 환경 실패"
+        return f"결과 파일 기준 판정 {len(judged)}건 중 {env}건이 환경 실패"
     return ""
 
 
@@ -218,14 +225,9 @@ def save_run(
 ) -> dict:
     cases = parse_junit(data)
     meta = _meta(app_version, exit_code)
-    directory = _suite_dir(suite)
-    # 파일 이름 순서 = 실행 순서다. CI 가 같은 밀리초에 두 번 올려도 덮어쓰지 않게 한 칸씩 민다.
-    stamp = int(time.time() * 1000)
-    while (directory / f"a_{stamp}.json").exists():
-        stamp += 1
-    run_id = f"a_{stamp}"
+    directory = _suite_dir(suite, create=True)
     record = {
-        "id": run_id,
+        "id": "",
         "suite": validate_suite(suite),
         "label": str(label or "").strip()[:80],
         "created_at": local_now_str(),
@@ -234,7 +236,20 @@ def save_run(
         "counts": _counts(cases),
         "cases": cases,
     }
-    _write_json_atomic(directory / f"{run_id}.json", record)
+    # 파일 이름 순서 = 실행 순서다. 같은 밀리초에 두 번 올라와도 덮어쓰지 않게, 이미 있는 이름이면
+    # 한 칸씩 민다. 확인과 생성 사이에 다른 요청이 끼지 않도록 배타 생성('x')으로 자리를 잡는다.
+    stamp = int(time.time() * 1000)
+    while True:
+        run_id = f"a_{stamp}"
+        try:
+            with (directory / f"{run_id}.json").open("x", encoding="utf-8") as f:
+                record["id"] = run_id
+                json.dump(record, f, ensure_ascii=False, indent=2)
+            break
+        except FileExistsError:
+            stamp += 1
+        except OSError as exc:
+            raise AutomationError(f"결과를 저장하지 못했습니다: {exc}") from exc
     return view(record, get_extras(suite)["holds"])
 
 
@@ -242,7 +257,7 @@ def list_suites() -> list[str]:
     base = settings.store_dir / "auto_runs"
     if not base.is_dir():
         return []
-    return sorted(p.name for p in base.iterdir() if p.is_dir() and _SUITE_RE.match(p.name))
+    return sorted(p.name for p in base.iterdir() if p.is_dir() and _SUITE_RE.fullmatch(p.name))
 
 
 #: 실행 목록에 싣는 요약 필드
@@ -251,17 +266,11 @@ SUMMARY_KEYS = ("id", "suite", "label", "created_at", "meta", "invalid", "counts
 
 def list_runs(suite: str) -> list[dict]:
     """실행 목록(오래된 순). 케이스 본문은 빼고 요약만."""
-    holds = get_extras(suite)["holds"]
-    items = []
-    for path in sorted(_suite_dir(suite).glob("a_*.json")):
-        record = _read_json(path, {})
-        if record:
-            items.append({k: v for k, v in view(record, holds).items() if k in SUMMARY_KEYS})
-    return items
+    return [{k: v for k, v in run.items() if k in SUMMARY_KEYS} for run in _load_runs(suite)]
 
 
 def _run_path(suite: str, run_id: str) -> Path:
-    if not _RUN_RE.match(str(run_id or "")):
+    if not _RUN_RE.fullmatch(str(run_id or "")):
         raise AutomationError("실행 ID 형식이 올바르지 않습니다.")
     return _suite_dir(suite) / f"{run_id}.json"
 
@@ -279,8 +288,17 @@ def read_run(suite: str, run_id: str) -> dict:
 
 
 def _load_runs(suite: str) -> list[dict]:
+    """스위트의 모든 실행(오래된 순, 보이는 판정 적용). 파일마다 한 번만 읽는다."""
+    directory = _suite_dir(suite)
+    if not directory.is_dir():
+        return []
     holds = get_extras(suite)["holds"]
-    return [view(_read_raw(suite, item["id"]), holds) for item in list_runs(suite)]
+    runs = []
+    for path in sorted(directory.glob("a_*.json")):
+        record = _read_json(path, {})
+        if record:
+            runs.append(view(record, holds))
+    return runs
 
 
 # ── 보이는 판정 — 보류 · 무효 · 실행 판정 ──────────────────
@@ -305,9 +323,11 @@ def view(record: dict, holds: dict | None = None) -> dict:
         cases.append(item)
 
     meta = {"app_version": "", "exit_code": None, **(record.get("meta") or {})}
-    # 자동 무효도 읽을 때 계산한다 — 보류를 건 뒤에도 라벨의 건수가 표의 건수와 맞는다.
+    # 자동 무효는 보류를 덧씌우기 전 '결과 파일 그대로'로 계산한다. 환경이 망가졌는지는 기획 보류와
+    # 무관하다 — 보류 하나로 과거 실행의 무효가 풀리면 그 실행이 비교 기준이 되어 거짓 '고쳐짐'이 뜬다.
     invalid = {"manual": None, "reason": "", **(record.get("invalid") or {})}
-    invalid["auto"] = _auto_invalid(cases, meta["exit_code"])
+    raw_cases = [{**c, "status": c["raw_status"]} for c in cases]
+    invalid["auto"] = _auto_invalid(raw_cases, meta["exit_code"])
     out = {**record, "meta": meta, "invalid": invalid, "cases": cases}
     out["raw_counts"] = _counts(record.get("cases") or [])
     out["counts"] = _counts(cases)
@@ -343,7 +363,7 @@ def verdict(record: dict) -> dict:
         warnings.append("종료 코드는 0(성공)인데 실패가 있습니다 — 실행 스크립트가 실패를 삼키는지 확인하세요.")
     if exit_code == 0 and not judged:
         warnings.append("종료 코드는 0(성공)이지만 통과·실패로 확인한 TC 가 없습니다 — 초록으로 보여도 검증한 것이 없습니다.")
-    if exit_code == 1 and not fail and not counts.get("blocked", 0):
+    if exit_code == 1 and not (record.get("raw_counts") or counts).get("fail", 0):
         warnings.append("종료 코드는 1(실패)인데 결과 파일엔 실패가 없습니다 — 결과 파일이 일부만 남았을 수 있습니다.")
     if exit_code in (2, 5):
         warnings.append(f"종료 코드 {exit_code}: {EXIT_CODES[exit_code]}")
@@ -410,6 +430,15 @@ def _valid_key(key: str) -> str:
     return key
 
 
+def _update_extras(suite: str, change) -> dict:
+    with _EXTRAS_LOCK:
+        _suite_dir(suite, create=True)
+        extras = get_extras(suite)
+        change(extras)
+        _save_extras(suite, extras)
+        return extras
+
+
 def set_hold(suite: str, key: str, reason: str) -> dict:
     """판정 보류 — 기획 답을 기다리는 등 '통과해도 믿으면 안 되는' TC.
 
@@ -419,32 +448,34 @@ def set_hold(suite: str, key: str, reason: str) -> dict:
     reason = str(reason or "").strip()[:200]
     if not reason:
         raise AutomationError("보류 사유를 적어 주세요(예: 기획 답변 대기).")
-    extras = get_extras(suite)
-    extras["holds"][key] = {"reason": reason, "at": local_now_str()}
-    _save_extras(suite, extras)
-    return extras
+    entry = {"reason": reason, "at": local_now_str()}
+    return _update_extras(suite, lambda e: e["holds"].__setitem__(key, entry))
 
 
 def clear_hold(suite: str, key: str) -> dict:
-    extras = get_extras(suite)
-    extras["holds"].pop(_valid_key(key), None)
-    _save_extras(suite, extras)
-    return extras
-
-
-def link_defect(suite: str, key: str, issue_id, url: str = "") -> dict:
-    """결함 등록 뒤 TC 와 결함 번호를 잇는다 — '계속 실패'에서 등록됐는지 바로 보이게."""
     key = _valid_key(key)
-    try:
-        number = int(issue_id)
-    except (TypeError, ValueError) as exc:
-        raise AutomationError("결함 번호는 숫자여야 합니다.") from exc
+    return _update_extras(suite, lambda e: e["holds"].pop(key, None))
+
+
+def link_defect(suite: str, key: str, issue_id, url: str) -> dict:
+    """결함 등록 뒤 TC 와 결함 번호를 잇는다 — '계속 실패'에서 등록됐는지 바로 보이게.
+
+    링크 주소는 받지 않고 호출하는 쪽(서버)이 번호로 만든다 — 화면에 그대로 박히는 href 라서.
+    """
+    key = _valid_key(key)
+    if isinstance(issue_id, bool) or not re.fullmatch(r"[0-9]{1,9}", str(issue_id)):
+        raise AutomationError("결함 번호는 1 이상의 정수여야 합니다.")
+    number = int(issue_id)
     if number <= 0:
-        raise AutomationError("결함 번호는 1 이상이어야 합니다.")
-    extras = get_extras(suite)
-    extras["links"][key] = {"id": number, "url": str(url or "")[:300], "at": local_now_str()}
-    _save_extras(suite, extras)
-    return extras
+        raise AutomationError("결함 번호는 1 이상의 정수여야 합니다.")
+    entry = {"id": number, "url": url, "at": local_now_str()}
+    return _update_extras(suite, lambda e: e["links"].__setitem__(key, entry))
+
+
+def unlink_defect(suite: str, key: str) -> dict:
+    """잘못 이었거나 결함이 닫힌 뒤 다시 실패할 때 — 연결을 끊어야 '결함 초안'이 다시 보인다."""
+    key = _valid_key(key)
+    return _update_extras(suite, lambda e: e["links"].pop(key, None))
 
 
 # ── 지난 실행 대비 비교 ─────────────────────────────────
@@ -490,10 +521,16 @@ def compare_latest(suite: str, run_id: str | None = None) -> dict:
     if not runs:
         raise AutomationError("이 스위트에는 아직 올린 실행 결과가 없습니다.")
     ids = [r["id"] for r in runs]
-    index = ids.index(run_id) if run_id in ids else len(ids) - 1
+    if run_id and run_id not in ids:
+        # 없는 실행을 조용히 최신으로 바꾸면 다른 실행의 결과(엑셀 포함)를 내려보내게 된다.
+        raise AutomationError("해당 실행을 찾을 수 없습니다.")
+    index = ids.index(run_id) if run_id else len(ids) - 1
     current = runs[index]
-    previous = next((r for r in reversed(runs[:index]) if not is_invalid(r)), None)
-    skipped = sum(1 for r in runs[:index] if is_invalid(r) and (previous is None or r["id"] > previous["id"]))
+    # 비교 기준은 '믿을 수 있고 실제로 확인한' 실행 — 무효와 '확인한 TC 없음'은 건너뛴다.
+    # 확인한 TC 없음을 기준으로 삼으면 이미 알던 실패가 다음 실행에 '새 실패'로 올라온다.
+    usable = [r for r in runs[:index] if r["verdict"]["code"] not in ("invalid", "no_evidence")]
+    previous = usable[-1] if usable else None
+    skipped = sum(1 for r in runs[:index] if previous is None or r["id"] > previous["id"])
 
     result = compare(previous, current)
     links = get_extras(suite)["links"]
@@ -509,10 +546,11 @@ def compare_latest(suite: str, run_id: str | None = None) -> dict:
             "verdict": current["verdict"],
             "meta": current["meta"],
             "invalid": current["invalid"],
-            "skipped_invalid": skipped,
+            "skipped_invalid": skipped,  # 건너뛴 무효·확인 없음 실행 수
             "version_changed": bool(previous and before_version != now_version),
             "previous_version": before_version,
             "blocked": [c for c in current["cases"] if c["status"] == "blocked"],
+            "keys": [c["key"] for c in current["cases"]],  # 통과한 TC 도 화면에서 보류할 수 있게
         }
     )
     return result

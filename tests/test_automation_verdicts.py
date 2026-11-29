@@ -257,7 +257,9 @@ def test_linked_defect_shows_on_still_failing_case(data_dir):
 
 def test_link_rejects_non_numbers(data_dir):
     with pytest.raises(automation.AutomationError):
-        automation.link_defect("web", key("a"), "abc")
+        automation.link_defect("web", key("a"), "abc", "")
+    with pytest.raises(automation.AutomationError):
+        automation.link_defect("web", key("a"), True, "")  # int(True) == 1 로 새지 않게
 
 
 # ── API ──────────────────────────────────────────────
@@ -360,12 +362,98 @@ def test_exit_zero_without_judged_cases_warns(data_dir):
     assert any("확인한 TC 가 없습니다" in w for w in run["verdict"]["warnings"])
 
 
-def test_auto_invalid_label_follows_holds(data_dir):
-    # 보류를 건 뒤에도 무효 라벨의 건수가 표에 보이는 건수와 맞아야 한다
-    run = automation.save_run("web", junit(a=("fail", ENV), b=("fail", ENV), c=("fail", ENV)))
-    assert "판정한 3건 중 3건" in run["verdict"]["label"]
+def test_auto_invalid_ignores_holds(data_dir):
+    # 무효(환경)는 결과 파일 그대로 판단한다. 보류 하나로 과거 무효가 풀리면 그 실행이 비교 기준이
+    # 되어 거짓 '고쳐짐'이 뜬다(리뷰에서 재현된 경우).
+    automation.save_run("web", junit(a="pass", b="pass", c="pass", d="pass"))
+    broken = automation.save_run("web", junit(a="pass", b="pass", c=("fail", ENV), d=("fail", ENV)))
+    automation.save_run("web", junit(a="pass", b="pass", c="pass", d="pass"))
+    automation.set_hold("web", key("c"), "대기")
+
+    assert automation.read_run("web", broken["id"])["verdict"]["code"] == "invalid"
+    assert "결과 파일 기준" in automation.read_run("web", broken["id"])["verdict"]["label"]
+    diff = automation.compare_latest("web")
+    assert diff["fixed"] == [] and diff["skipped_invalid"] == 1
+
+
+def test_no_evidence_run_is_not_a_baseline(data_dir):
+    automation.save_run("web", junit(a="fail"))
+    automation.save_run("web", junit(a="skip"), exit_code=0)
+    automation.save_run("web", junit(a="fail"))
+    diff = automation.compare_latest("web")
+    assert diff["new_fail"] == []
+    assert [c["name"] for c in diff["still_fail"]] == ["a"]
+
+
+def test_unknown_run_id_is_an_error_not_latest(data_dir, client):
+    automation.save_run("web", junit(a="pass"))
+    with pytest.raises(automation.AutomationError):
+        automation.compare_latest("web", "a_0000000000")
+    assert client.get("/api/auto/export.xlsx?suite=web&run_id=a_0000000000").status_code == 400
+
+
+@pytest.mark.parametrize("name", [".", ".."])
+def test_dot_suite_names_rejected(data_dir, name):
+    with pytest.raises(automation.AutomationError):
+        automation.validate_suite(name)
+
+
+def test_reading_does_not_create_suite(client):
+    client.get("/api/auto/runs?suite=spam-001")
+    assert client.get("/api/auto/suites").get_json()["suites"] == []
+
+
+def test_invalid_flag_must_be_bool(client):
+    run_id = upload(client, "web", junit(a="fail")).get_json()["run"]["id"]
+    res = client.post(f"/api/auto/runs/{run_id}/invalid", json={"suite": "web", "invalid": 1})
+    assert res.status_code == 400
+
+
+def test_exit_one_warning_survives_hold_on_passing_case(data_dir):
     automation.set_hold("web", key("a"), "대기")
-    assert "판정한 2건 중 2건" in automation.read_run("web", run["id"])["verdict"]["label"]
+    run = automation.save_run("web", junit(a="pass", b="pass"), exit_code=1)
+    assert any("일부만 남았을" in w for w in run["verdict"]["warnings"])
+
+
+def test_link_url_is_built_by_server_and_can_be_removed(client):
+    upload(client, "web", junit(a="fail"))
+    body = client.post(
+        "/api/auto/links", json={"suite": "web", "key": key("a"), "issue_id": 5, "url": "javascript:alert(1)"}
+    ).get_json()
+    assert body["links"][key("a")]["url"] == "https://redmine.test/issues/5"
+    body = client.post("/api/auto/links/delete", json={"suite": "web", "key": key("a")}).get_json()
+    assert body["links"] == {}
+
+
+def test_export_strips_control_characters(client):
+    upload(client, "web", junit(a="fail"), label="nightly\x1b[0m")
+    client.post("/api/auto/holds", json={"suite": "web", "key": key("b"), "reason": "대기\x07"})
+    assert client.get("/api/auto/export.xlsx?suite=web").status_code == 200
+
+
+def test_concurrent_holds_are_not_lost(data_dir):
+    import threading
+
+    threads = [
+        threading.Thread(target=automation.set_hold, args=("web", f"k{i}", "대기")) for i in range(16)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(automation.get_extras("web")["holds"]) == 16
+
+
+def test_concurrent_uploads_in_same_millisecond_all_saved(data_dir, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(automation.time, "time", lambda: 1_700_000_000.0)
+    threads = [threading.Thread(target=automation.save_run, args=("web", junit(a="pass"))) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(automation.list_runs("web")) == 8
 
 
 def test_export_names_previous_run_for_humans(client):
