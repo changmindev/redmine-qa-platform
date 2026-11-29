@@ -150,3 +150,136 @@ def build_workbook(cases: list[dict], mode: str = "full") -> io.BytesIO:
     wb.save(stream)
     stream.seek(0)
     return stream
+
+
+# ── 자동화 실행 결과 ───────────────────────────────────────
+
+AUTO_STATUS_LABEL = {
+    "pass": "Pass",
+    "fail": "Fail",
+    "skip": "Skip",
+    "xfail": "알려진 결함",
+    "blocked": "Blocked",
+}
+_AUTO_HEADERS = [
+    "그룹", "TC", "자동화 결과", "최종 판정", "지난 실행 대비",
+    "원인 추정", "보류 사유", "실패 메시지", "결함", "비고",
+]
+_AUTO_WIDTHS = [26, 40, 12, 12, 14, 16, 22, 60, 9, 30]
+#: 최종 판정 드롭다운. 자동화 결과와 따로 두는 이유: 사람이 확인한 뒤 바꾸는 칸이라서다.
+_AUTO_FINAL_CHOICES = ("Pass", "Fail", "Blocked", "Skip", "알려진 결함", "N/A")
+
+
+def _header_row(ws) -> None:
+    fill = PatternFill("solid", fgColor="4F46E5")
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = fill
+        cell.alignment = Alignment(vertical="center", horizontal="center")
+
+
+def _run_name(run: dict | None) -> str:
+    if not run:
+        return "(없음 — 첫 유효 실행)"
+    return " · ".join(v for v in (run.get("created_at"), run.get("label")) if v) or run.get("id", "")
+
+
+def build_auto_workbook(run: dict, diff: dict, cause_labels: dict) -> io.BytesIO:
+    """자동화 실행 1회 → xlsx. 결과 시트 + 요약 시트.
+
+    요약 건수는 숫자로 박지 않고 COUNTIF 수식으로 둔다 — 엑셀에서 '최종 판정'을
+    고치면 요약이 따라 바뀐다. 비율은 싣지 않는다(무엇을 분모로 볼지가 팀마다 다르다).
+    """
+    if not HAS_XLSX:
+        raise ExcelUnavailable("openpyxl 미설치. 'pip install openpyxl' 후 다시 시도하세요.")
+
+    change = {}
+    for bucket, label in (("new_fail", "새 실패"), ("still_fail", "계속 실패"), ("fixed", "고쳐짐")):
+        for case in diff.get(bucket) or []:
+            change[case["key"]] = label
+    for key in diff.get("added") or []:
+        change.setdefault(key, "새 TC")
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "결과"
+    ws.append(_AUTO_HEADERS)
+    _header_row(ws)
+    for case in run.get("cases") or []:
+        defect = case.get("defect") or {}
+        ws.append([_safe(v) for v in (
+            case.get("group", ""), case.get("name", ""),
+            AUTO_STATUS_LABEL.get(case.get("raw_status", case.get("status")), ""),
+            AUTO_STATUS_LABEL.get(case.get("status"), ""),
+            change.get(case["key"], ""),
+            cause_labels.get(case.get("cause"), "") if case.get("cause") else "",
+            case.get("hold_reason", ""),
+            case.get("message", ""),
+            f"#{defect['id']}" if defect.get("id") else "",
+            "",
+        )])
+
+    for idx, width in enumerate(_AUTO_WIDTHS, start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = width
+    ws.freeze_panes = "C2"
+    last_row = max(ws.max_row, 2)
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(_AUTO_HEADERS))}{last_row}"
+    wrap = Alignment(vertical="top", wrap_text=True)
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            cell.alignment = wrap
+
+    final_col = get_column_letter(_AUTO_HEADERS.index("최종 판정") + 1)
+    final_range = f"{final_col}2:{final_col}{last_row}"
+    validation = DataValidation(
+        type="list", formula1='"' + ",".join(_AUTO_FINAL_CHOICES) + '"', allow_blank=True
+    )
+    ws.add_data_validation(validation)
+    validation.add(final_range)
+    for label, bg, fg in _RESULT_FILLS:
+        for col in ("C", final_col):
+            ws.conditional_formatting.add(
+                f"{col}2:{col}{last_row}",
+                CellIsRule(
+                    operator="equal",
+                    formula=[f'"{label}"'],
+                    fill=PatternFill("solid", fgColor=bg),
+                    font=Font(color=fg, bold=True),
+                ),
+            )
+
+    # 요약 시트
+    summary = wb.create_sheet("요약")
+    meta = run.get("meta") or {}
+    verdict = run.get("verdict") or {}
+    rows = [
+        ("스위트", run.get("suite", "")),
+        ("실행", run.get("id", "")),
+        ("올린 시각", run.get("created_at", "")),
+        ("메모", run.get("label", "")),
+        ("앱 버전", meta.get("app_version", "")),
+        ("종료 코드", "" if meta.get("exit_code") is None else meta["exit_code"]),
+        ("종료 코드 뜻", verdict.get("exit_meaning", "")),
+        ("실행 판정", verdict.get("label", "")),
+        ("경고", " / ".join(verdict.get("warnings") or [])),
+        ("비교한 앞 실행", _run_name(diff.get("previous"))),
+    ]
+    for key, value in rows:
+        summary.append([key, _safe(value)])
+    summary.append([])
+    summary.append(["최종 판정", "건수"])
+    head_row = summary.max_row
+    for cell in summary[head_row]:
+        cell.font = Font(bold=True)
+    for label in _AUTO_FINAL_CHOICES:
+        summary.append([label, f'=COUNTIF(결과!{final_range},"{label}")'])
+    summary.append(["합계", f"=COUNTA(결과!{final_range})"])
+    for cell in summary["A"]:
+        cell.font = Font(bold=True)
+    summary.column_dimensions["A"].width = 16
+    summary.column_dimensions["B"].width = 60
+
+    stream = io.BytesIO()
+    wb.save(stream)
+    stream.seek(0)
+    return stream
