@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import secrets
+import threading
 
 from flask import Blueprint, jsonify, request, send_file
 
@@ -290,6 +291,13 @@ def export_xlsx():
 #   서명 키는 프로세스가 뜰 때마다 새로 만든다 — 서버를 재시작하면 미리보기를 다시 해야 한다.
 _PREVIEW_KEY = secrets.token_bytes(32)
 
+#: 이미 등록에 쓴 확인 토큰. 서명만으로는 같은 미리보기로 두 번 등록하는 걸 막지 못한다
+#: (버튼을 두 번 누르거나, 등록 뒤 화면 오류로 다시 누르면 같은 결함이 둘 생긴다).
+#: 프로세스 메모리에만 두며, 서명 키도 재시작 때 바뀌므로 재시작 뒤 옛 토큰은 어차피 거절된다.
+_USED_TOKENS: set[str] = set()
+_USED_LOCK = threading.Lock()
+_USED_MAX = 5000
+
 
 def _defect_fields(data: dict) -> dict:
     subject = str(data.get("subject") or "").strip()
@@ -347,13 +355,25 @@ def redmine_issue():
         raise BadRequest("미리보기 뒤에 내용이 바뀌었습니다. 다시 미리보기 하세요.")
     if data.get("confirmed") is not True:
         raise BadRequest("'직접 확인했습니다'에 체크해야 등록됩니다.")
+    with _USED_LOCK:
+        if token in _USED_TOKENS:
+            raise BadRequest("이 미리보기로는 이미 등록했습니다. 같은 결함이 두 번 만들어지지 않게 막았습니다.")
+        if len(_USED_TOKENS) >= _USED_MAX:
+            _USED_TOKENS.clear()
+        _USED_TOKENS.add(token)
 
-    issue = redmine.create_issue(
-        fields["project_id"] or None,
-        fields["subject"],
-        fields["description"],
-        tracker_id=_resolve_tracker_id(fields["tracker"]),
-    )
+    try:
+        issue = redmine.create_issue(
+            fields["project_id"] or None,
+            fields["subject"],
+            fields["description"],
+            tracker_id=_resolve_tracker_id(fields["tracker"]),
+        )
+    except Exception:
+        # 등록이 실패했으면 같은 미리보기로 다시 시도할 수 있어야 한다
+        with _USED_LOCK:
+            _USED_TOKENS.discard(token)
+        raise
     issue_id = issue.get("id")
     log.info("결함 등록 #%s (확인 후 등록)", issue_id)
     return jsonify(

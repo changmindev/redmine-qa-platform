@@ -299,3 +299,31 @@ def test_oversized_request_is_rejected_before_reading_body(app, client):
     )
     assert resp.status_code == 413
     assert "error" in resp.get_json()
+
+
+def test_same_preview_cannot_register_twice(client, fake_create_issue):
+    # 버튼을 두 번 누르거나 등록 뒤 화면 오류로 다시 눌러도 결함이 하나만 생겨야 한다
+    token = client.post("/api/redmine_issue/preview", json=DEFECT).get_json()["confirm_token"]
+    body = {**DEFECT, "confirm_token": token, "confirmed": True}
+    assert client.post("/api/redmine_issue", json=body).status_code == 200
+    second = client.post("/api/redmine_issue", json=body)
+    assert second.status_code == 400 and "이미 등록" in second.get_json()["error"]
+    assert len(fake_create_issue) == 1
+
+
+def test_failed_registration_can_be_retried_with_same_preview(client, monkeypatch):
+    from redmine_report.services import redmine
+
+    calls = []
+
+    def flaky_create(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise redmine.RedmineError("일시 오류")
+        return {"id": 7}
+
+    monkeypatch.setattr(redmine, "create_issue", flaky_create)
+    token = client.post("/api/redmine_issue/preview", json=DEFECT).get_json()["confirm_token"]
+    body = {**DEFECT, "confirm_token": token, "confirmed": True}
+    assert client.post("/api/redmine_issue", json=body).status_code != 200
+    assert client.post("/api/redmine_issue", json=body).get_json()["id"] == 7

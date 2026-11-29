@@ -14,7 +14,8 @@
 <link rel="stylesheet" href="{{ static_url('css/base.css') }}">
 <link rel="stylesheet" href="{{ static_url('css/testcases.css') }}">
 </head>
-<body>
+<body data-demo="{{ 1 if demo_mode else 0 }}">
+{% if demo_mode %}<div class="demo-banner" role="note">데모 모드 — LoyalHub 저장소의 실제 결함 기록과 E2E 테스트 이름으로 만든 예시 데이터입니다. Redmine·Claude 를 부르지 않고, 결함 등록도 실제로 나가지 않습니다.</div>{% endif %}
 <div id="toast" role="status" aria-live="polite"></div>
 
 <header class="appbar">
@@ -1542,9 +1543,12 @@ $("#tester-name").addEventListener("change", () => {
   scheduleRunSave();
 });
 
-// 기본값: 오늘 ~ 오늘
+// 기본값: 오늘 ~ 오늘. 데모 모드는 예시 이슈가 최근 45일에 퍼져 있어서 처음부터 잡히게 넓힌다.
 const today = new Date().toISOString().slice(0, 10);
 fromEl.value = today; toEl.value = today;
+if (document.body.dataset.demo === "1"){
+  fromEl.value = new Date(Date.now() - 45 * 86400000).toISOString().slice(0, 10);
+}
 
 // 프로젝트: 대시보드와 공유(localStorage) → 없으면 템플릿 기본값 유지
 const savedProj = localStorage.getItem("tc_project");

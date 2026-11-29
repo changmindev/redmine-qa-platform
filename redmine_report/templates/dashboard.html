@@ -16,6 +16,7 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 </head>
 <body>
+{% if demo_mode %}<div class="demo-banner" role="note">데모 모드 — LoyalHub 저장소의 실제 결함 기록과 E2E 테스트 이름으로 만든 예시 데이터입니다. Redmine·Claude 를 부르지 않고, 결함 등록도 실제로 나가지 않습니다.</div>{% endif %}
 
 <div id="loading"><div class="spinner"></div><p>데이터 불러오는 중…</p></div>
 <div id="toast" role="status" aria-live="polite"></div>
