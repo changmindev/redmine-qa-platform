@@ -14,6 +14,7 @@
 <link rel="stylesheet" href="{{ static_url('css/automation.css') }}">
 </head>
 <body>
+{% if demo_mode %}<div class="demo-banner" role="note">데모 모드 — LoyalHub 저장소의 실제 결함 기록과 E2E 테스트 이름으로 만든 예시 데이터입니다. Redmine·Claude 를 부르지 않고, 결함 등록도 실제로 나가지 않습니다.</div>{% endif %}
 
 <header class="appbar">
   <div class="appbar-in">
@@ -60,7 +61,7 @@
       <button type="submit" id="up-submit">올리기</button>
     </form>
     <p class="auto-msg" id="up-msg" role="status"></p>
-    <p class="modal-help">CI 에서는 같은 주소로 바로 올릴 수 있습니다: <code>curl -F suite=이름 -F file=@results.xml -F exit_code=$? -F app_version=1.4.2 http://허브주소/api/auto/runs</code> — 종료 코드를 함께 보내면 "종료 코드는 0 인데 확인한 TC 없음" 같은 어긋남을 잡아 줍니다.</p>
+    <p class="modal-help">CI 에서는 같은 주소로 바로 올릴 수 있습니다: <code>pytest --junitxml=r.xml || code=$?; curl -F suite=이름 -F file=@r.xml -F exit_code=${code:-0} http://허브주소/api/auto/runs</code> — 종료 코드를 함께 보내면 "종료 코드는 0 인데 확인한 TC 없음" 같은 어긋남을 잡아 줍니다(종료 코드 뜻은 pytest 기준).</p>
   </section>
 
   <div class="auto-toolbar">
@@ -86,7 +87,13 @@
     </section>
 
     <section class="card">
-      <h2 class="card-title">판정 보류 TC <span class="hint">기획 답변 대기 등 — 자동화가 통과해도 통과로 세지 않고 Blocked 로 둡니다. 원래 결과는 그대로 남습니다</span></h2>
+      <h2 class="card-title">판정 보류 TC <span class="hint">기획 답변 대기 등 — 자동화가 통과해도 통과로 세지 않고 Blocked 로 둡니다. 결과 파일은 그대로 두고 화면·엑셀에서만 덧씌우므로, 풀면 지난 실행 판정도 원래대로 돌아옵니다</span></h2>
+      <div class="auto-hold-add">
+        <label for="hold-key">이 실행의 TC</label>
+        <input type="text" id="hold-key" list="hold-keys" placeholder="TC 이름으로 찾기 — 통과한 TC 도 보류할 수 있습니다">
+        <datalist id="hold-keys"></datalist>
+        <button type="button" class="ghost btn-sm" id="hold-add">판정 보류</button>
+      </div>
       <div id="holds-body"></div>
     </section>
 
@@ -100,7 +107,9 @@
   </div>
 </main>
 
-<div class="modal" id="reason-modal" hidden>
+<div id="toast" role="alert" aria-live="assertive"></div>
+
+<div class="modal" id="reason-modal" hidden role="dialog" aria-modal="true" aria-labelledby="reason-title">
   <div class="modal-box">
     <h3 id="reason-title">사유 입력</h3>
     <p class="auto-target" id="reason-target"></p>
@@ -115,11 +124,11 @@
   </div>
 </div>
 
-<div class="modal" id="bug-modal" hidden>
+<div class="modal" id="bug-modal" hidden role="dialog" aria-modal="true" aria-labelledby="bug-title">
   <div class="modal-box">
-    <h3>🐞 Redmine 결함 등록 <span class="bug-step" id="bug-step">1/2 내용 작성</span></h3>
+    <h3 id="bug-title">🐞 Redmine 결함 등록 <span class="bug-step" id="bug-step">1/2 내용 작성</span></h3>
     <div id="bug-edit">
-      <p class="modal-help">자동화 실패로 만든 초안입니다. <b>실패 ≠ 결함</b> — 직접 재현해 보고 [재현 절차]·[기대 결과]를 채운 뒤 미리보기로 넘어가세요.</p>
+      <p class="modal-help">자동화 실패로 만든 초안입니다. <b>실패 ≠ 결함</b> — 직접 재현해 보고 [재현 절차]·[기대 결과]를 채운 뒤 미리보기로 넘어가세요. 비어 있으면 미리보기에서 경고합니다.</p>
       <label for="bug-subject">제목</label>
       <input type="text" id="bug-subject" style="width:100%">
       <label for="bug-desc">설명</label>
@@ -180,16 +189,40 @@ async function loadSuites(select){
 }
 
 const CAUSE = { env: "환경 의심", script: "테스트 코드 의심", product: "제품 결함 의심", unknown: "원인 미상" };
-const VERDICT_CLS = { pass: "is-good", fail: "is-bad", invalid: "is-warn", no_evidence: "is-warn" };
 const CAUSE_CLS = { env: "cause-env", script: "cause-script", product: "cause-product", unknown: "cause-unknown" };
+// 통과여도 확인 못 한 TC 가 있으면 초록으로 보이지 않게 한다 — 초록은 '전부 확인함'일 때만.
+const verdictCls = v => v.code === "pass" ? (v.unchecked ? "is-warn" : "is-good")
+  : ({ fail: "is-bad", invalid: "is-warn", no_evidence: "is-warn" }[v.code] || "");
 let board = { cmp: null, holds: {} };
+let boardSeq = 0;   // 스위트를 빨리 바꿀 때 늦게 온 이전 응답이 화면을 덮지 않게
 // "그룹::이름" → [이름, 그룹] — 비교 목록과 같은 읽는 순서로 보인다
 const splitKey = k => { const i = k.lastIndexOf("::"); return i < 0 ? [k, ""] : [k.slice(i + 2), k.slice(0, i)]; };
 const keyName = k => { const [name, group] = splitKey(k); return group ? `${name} (${group})` : name; };
+const isHttp = u => /^https?:\/\//i.test(String(u || ""));
 
+function toast(msg){
+  const t = $("#toast");
+  t.textContent = msg; t.style.display = "block";
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => { t.style.display = "none"; }, 5000);
+}
+
+// 요청이 끝날 때까지 버튼을 꺼 둔다 — 두 번 눌러 같은 요청이 두 번 가지 않게.
+async function busy(btn, work){
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try { return await work.call(null); } finally { btn.disabled = false; }
+}
+
+function defectChip(d){
+  return isHttp(d.url)
+    ? `<a class="chip auto-defect" href="${esc(d.url)}" target="_blank" rel="noopener">#${esc(d.id)}</a>`
+    : `<span class="chip auto-defect">#${esc(d.id)}</span>`;
+}
 function caseActions(c, withBug){
   return `<span class="auto-acts">
     ${withBug && !c.defect ? `<button type="button" class="ghost btn-sm" data-act="bug" data-key="${esc(c.key)}">결함 초안</button>` : ""}
+    ${c.defect ? `<button type="button" class="ghost btn-sm" data-act="unlink" data-key="${esc(c.key)}" title="잘못 이었거나 결함이 닫힌 뒤 다시 실패했을 때">연결 끊기</button>` : ""}
     ${board.holds[c.key] ? "" : `<button type="button" class="ghost btn-sm" data-act="hold" data-key="${esc(c.key)}">판정 보류</button>`}
   </span>`;
 }
@@ -198,7 +231,7 @@ function caseList(items, empty, withBug){
   return `<ul class="auto-list">${items.map(c => `
     <li><span class="auto-name">${esc(c.name)}</span> <span class="muted">${esc(c.group)}</span>
     ${c.cause ? `<span class="chip auto-cause ${CAUSE_CLS[c.cause] || ""}" title="실패 메시지로 고른 추정값입니다 — 판정을 바꾸지 않습니다">${esc(CAUSE[c.cause] || c.cause)}</span>` : ""}
-    ${c.defect ? `<a class="chip auto-defect" href="${esc(c.defect.url || "#")}" target="_blank" rel="noopener">#${esc(c.defect.id)}</a>` : ""}
+    ${c.defect ? defectChip(c.defect) : ""}
     ${caseActions(c, withBug)}
     ${c.message ? `<div class="auto-err">${esc(c.message)}</div>` : ""}</li>`).join("")}</ul>`;
 }
@@ -208,8 +241,8 @@ function renderVerdict(cmp){
   const bits = [];
   if (m.exit_code !== null && m.exit_code !== undefined) bits.push(`종료 코드 ${esc(m.exit_code)} — ${esc(v.exit_meaning)}`);
   if (m.app_version) bits.push(`앱 버전 ${esc(m.app_version)}` + (cmp.version_changed ? ` <b>(직전 ${esc(cmp.previous_version || "기록 없음")} → 바뀜)</b>` : ""));
-  if (cmp.skipped_invalid) bits.push(`무효 실행 ${cmp.skipped_invalid}회를 건너뛰고 비교했습니다`);
-  $("#cmp-verdict").className = "auto-verdict " + (VERDICT_CLS[v.code] || "");
+  if (cmp.skipped_invalid) bits.push(`무효·확인 없음 실행 ${cmp.skipped_invalid}회를 건너뛰고 비교했습니다`);
+  $("#cmp-verdict").className = "auto-verdict " + verdictCls(v);
   $("#cmp-verdict").innerHTML = `<b>${esc(v.label)}</b>` +
     (bits.length ? `<span class="muted"> · ${bits.join(" · ")}</span>` : "") +
     (v.warnings.length ? `<ul class="auto-warn">${v.warnings.map(w => `<li>⚠ ${esc(w)}</li>`).join("")}</ul>` : "");
@@ -221,10 +254,13 @@ function renderHolds(){
     <li><span class="auto-name">${esc(splitKey(k)[0])}</span> <span class="muted">${esc(splitKey(k)[1])}</span>
     <span class="auto-acts"><button type="button" class="ghost btn-sm" data-act="unhold" data-key="${esc(k)}">보류 풀기</button></span>
     <div class="muted">${esc(h.reason)} · ${esc(h.at)}</div></li>`).join("")}</ul>`
-    : `<p class="muted auto-none">보류한 TC 가 없습니다. 비교 목록에서 ‘판정 보류’를 누르면 여기에 모입니다.</p>`;
+    : `<p class="muted auto-none">보류한 TC 가 없습니다.</p>`;
+  const keys = (board.cmp ? board.cmp.keys || [] : []).filter(k => !board.holds[k]);
+  $("#hold-keys").innerHTML = keys.map(k => `<option value="${esc(k)}">${esc(keyName(k))}</option>`).join("");
 }
 
 async function loadBoard(runId){
+  const seq = ++boardSeq;
   const q = "suite=" + encodeURIComponent(suite);
   const [runs, cmp, fl, hd] = await Promise.all([
     api("/api/auto/runs?" + q),
@@ -232,11 +268,12 @@ async function loadBoard(runId){
     api("/api/auto/flaky?" + q + "&window=" + $("#flaky-window").value),
     api("/api/auto/holds?" + q),
   ]);
+  if (seq !== boardSeq) return;
   board = { cmp, holds: hd.holds };
   $("#run-count").textContent = `실행 ${runs.runs.length}회`;
   $("#export-link").href = "/api/auto/export.xlsx?" + q + "&run_id=" + encodeURIComponent(cmp.current_id);
 
-  $("#cmp-hint").textContent = cmp.previous_id ? "" : "— 비교할 앞 실행(유효한 실행)이 없습니다";
+  $("#cmp-hint").textContent = cmp.previous_id ? "" : "— 비교할 앞 실행(유효하고 확인한 TC 가 있는 실행)이 없습니다";
   renderVerdict(cmp);
   const stat = (n, label, cls) => `<div class="auto-stat ${cls}"><b>${n}</b><span>${label}</span></div>`;
   $("#cmp-stats").innerHTML =
@@ -249,7 +286,10 @@ async function loadBoard(runId){
     `<h3 class="auto-h">새 실패 <span class="muted">— 가장 먼저 볼 것</span></h3>` + caseList(cmp.new_fail, "없습니다.", true) +
     `<h3 class="auto-h">계속 실패 <span class="muted">— 결함이 등록돼 있는지만 확인</span></h3>` + caseList(cmp.still_fail, "없습니다.", true) +
     `<h3 class="auto-h">고쳐짐 <span class="muted">— 결함을 닫아도 되는지 확인</span></h3>` + caseList(cmp.fixed, "없습니다.", false) +
-    (cmp.blocked.length ? `<h3 class="auto-h">판정 보류 <span class="muted">— 자동화 결과와 무관하게 Blocked</span></h3><ul class="auto-list">${cmp.blocked.map(c => `<li><span class="auto-name">${esc(c.name)}</span> <span class="muted">자동화: ${esc(c.raw_status)} · ${esc(c.hold_reason)}</span></li>`).join("")}</ul>` : "") +
+    (cmp.blocked.length ? `<h3 class="auto-h">판정 보류 <span class="muted">— 자동화 결과와 무관하게 Blocked</span></h3><ul class="auto-list">${cmp.blocked.map(c => `
+      <li><span class="auto-name">${esc(c.name)}</span> <span class="muted">${esc(c.group)}</span>
+      <span class="auto-acts"><button type="button" class="ghost btn-sm" data-act="unhold" data-key="${esc(c.key)}">보류 풀기</button></span>
+      <div class="muted">자동화 결과: ${esc(c.raw_status)} · ${esc(c.hold_reason)}</div></li>`).join("")}</ul>` : "") +
     (cmp.removed.length ? `<h3 class="auto-h">사라진 TC <span class="muted">— 실패 0건이어도 범위가 줄었을 수 있습니다</span></h3><ul class="auto-list">${cmp.removed.map(k => `<li>${esc(k)}</li>`).join("")}</ul>` : "");
 
   $("#flaky-body").innerHTML = fl.items.length ? `<div class="table-wrap"><table>
@@ -272,14 +312,40 @@ async function loadBoard(runId){
       : bad ? btnFor("valid", "유효로 보기", "자동으로 무효 처리된 실행을 비교에 다시 넣습니다")
       : manual === false ? btnFor("auto", "자동 판정으로", "사람이 정한 '유효'를 지우고 자동 판정을 따릅니다")
       : btnFor("invalid", "무효 표시", "비교 기준과 불안정 TC 계산에서 뺍니다");
+    // 보류 때문에 결과 파일과 다르게 보이는 실행은 표시한다 — 지난 이력이 바뀐 것처럼 읽히지 않게
+    const held = r.raw_counts && (r.raw_counts.pass !== r.counts.pass || r.raw_counts.fail !== r.counts.fail);
     const rowCls = [r.id === current && "auto-current", bad && "auto-invalid"].filter(Boolean).join(" ");
     return `<tr class="${rowCls}" data-name="${esc([r.created_at, r.label].filter(Boolean).join(" · "))}">
     <td>${esc(r.created_at)}</td><td>${esc(r.label)}</td><td>${esc(r.meta.app_version)}</td>
-    <td><span class="chip auto-v ${VERDICT_CLS[r.verdict.code] || ""}" title="${esc(r.verdict.label)}">${esc(r.verdict.label)}</span></td>
+    <td><span class="chip auto-v ${verdictCls(r.verdict)}" title="${esc(r.verdict.label)}">${esc(r.verdict.label)}</span>${held ? `<div class="muted auto-held" title="결과 파일: 통과 ${r.raw_counts.pass} · 실패 ${r.raw_counts.fail}">보류 반영</div>` : ""}</td>
     <td class="num">${r.counts.pass}</td><td class="num">${r.counts.fail}</td><td class="num">${r.counts.skip}</td><td class="num">${r.counts.blocked}</td><td class="num">${r.counts.xfail}</td>
     <td class="auto-acts-cell"><button type="button" class="ghost btn-sm" data-act="cmp" data-run="${esc(r.id)}">이 실행 비교</button> ${toggle}</td></tr>`;
   }).join("");
 }
+
+// ── 창(모달) 공통: 열 때 포커스를 안으로, Tab 은 안에서만 돌고, 닫으면 누른 버튼으로 돌려준다 ──
+let modalOpener = null;
+function openModal(id, focusSel){
+  modalOpener = document.activeElement;
+  $("#" + id).hidden = false;
+  (focusSel ? $(focusSel) : $("#" + id).querySelector("input, textarea, button"))?.focus();
+}
+function closeModal(id){
+  $("#" + id).hidden = true;
+  if (modalOpener && document.contains(modalOpener)) modalOpener.focus();
+  modalOpener = null;
+}
+document.addEventListener("keydown", e => {
+  const open = [...document.querySelectorAll(".modal")].find(m => !m.hidden);
+  if (!open) return;
+  if (e.key === "Escape"){ open.querySelector(".modal-actions button.ghost:last-of-type")?.click(); return; }
+  if (e.key !== "Tab") return;
+  const items = [...open.querySelectorAll("input, textarea, button, a[href]")].filter(el => !el.disabled && el.offsetParent !== null);
+  if (!items.length) return;
+  const first = items[0], last = items[items.length - 1];
+  if (e.shiftKey && document.activeElement === first){ e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last){ e.preventDefault(); first.focus(); }
+});
 
 // ── 사유 입력 창(판정 보류 · 무효 표시) ──
 let reasonDone = null;
@@ -290,27 +356,21 @@ function askReason(title, target, help, placeholder, onOk){
   $("#reason-input").value = ""; $("#reason-input").placeholder = placeholder;
   $("#reason-msg").textContent = "";
   reasonDone = onOk;
-  $("#reason-modal").hidden = false;
-  $("#reason-input").focus();
+  openModal("reason-modal", "#reason-input");
 }
-$("#reason-cancel").addEventListener("click", () => { $("#reason-modal").hidden = true; reasonDone = null; });
-$("#reason-ok").addEventListener("click", async () => {
+$("#reason-cancel").addEventListener("click", () => { reasonDone = null; closeModal("reason-modal"); });
+$("#reason-ok").addEventListener("click", e => busy(e.currentTarget, async () => {
   const reason = $("#reason-input").value.trim();
   if (!reason){ $("#reason-msg").className = "auto-msg err"; $("#reason-msg").textContent = "사유를 적어 주세요."; return; }
-  try { await reasonDone(reason); $("#reason-modal").hidden = true; reasonDone = null; }
+  try { await reasonDone(reason); reasonDone = null; closeModal("reason-modal"); }
   catch (err){ $("#reason-msg").className = "auto-msg err"; $("#reason-msg").textContent = "실패: " + err.message; }
-});
-$("#reason-input").addEventListener("keydown", e => { if (e.key === "Enter") $("#reason-ok").click(); });
-document.addEventListener("keydown", e => {
-  if (e.key !== "Escape") return;
-  if (!$("#reason-modal").hidden) $("#reason-cancel").click();
-  else if (!$("#bug-modal").hidden) $("#bug-cancel").click();
-});
+}));
+$("#reason-input").addEventListener("keydown", e => { if (e.key === "Enter" && !e.isComposing) $("#reason-ok").click(); });
 
 const post = (url, body) => api(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
 // ── 결함 등록: 초안(서버) → 미리보기(서버 서명) → 확인 후 등록 ──
-let bugKey = null, bugPreview = null;
+let bugKey = null, bugPreview = null, bugDone = false;
 function showBugStep(step){
   const review = step === "review";
   $("#bug-edit").hidden = review; $("#bug-review").hidden = !review;
@@ -318,14 +378,16 @@ function showBugStep(step){
   $("#bug-step").textContent = review ? "2/2 확인 후 등록" : "1/2 내용 작성";
   if (!review){ bugPreview = null; $("#bug-confirm").checked = false; $("#bug-submit").disabled = true; }
   $("#bug-msg").className = "auto-msg"; $("#bug-msg").textContent = "";
+  (review ? $("#bug-confirm") : $("#bug-subject")).focus();
 }
 async function openBug(key){
   const draft = await post("/api/auto/defect_draft", { suite, run_id: board.cmp.current_id, key });
-  bugKey = key;
+  bugKey = key; bugDone = false;
   $("#bug-subject").value = draft.subject; $("#bug-desc").value = draft.description;
-  showBugStep("edit"); $("#bug-modal").hidden = false;
+  openModal("bug-modal", "#bug-subject");
+  showBugStep("edit");
 }
-$("#bug-preview").addEventListener("click", async () => {
+$("#bug-preview").addEventListener("click", e => busy(e.currentTarget, async () => {
   try {
     bugPreview = await post("/api/redmine_issue/preview", { subject: $("#bug-subject").value.trim(), description: $("#bug-desc").value });
     $("#bug-preview-subject").textContent = bugPreview.subject;
@@ -334,26 +396,41 @@ $("#bug-preview").addEventListener("click", async () => {
     $("#bug-warn").hidden = !bugPreview.warnings.length;
     showBugStep("review");
   } catch (err){ $("#bug-msg").className = "auto-msg err"; $("#bug-msg").textContent = "미리보기 실패: " + err.message; }
-});
+}));
 $("#bug-back").addEventListener("click", () => showBugStep("edit"));
-$("#bug-cancel").addEventListener("click", () => { $("#bug-modal").hidden = true; bugKey = null; bugPreview = null; });
-$("#bug-confirm").addEventListener("change", e => { $("#bug-submit").disabled = !e.target.checked; });
+$("#bug-cancel").addEventListener("click", () => {
+  const reload = bugDone;
+  bugKey = null; bugPreview = null; bugDone = false;
+  closeModal("bug-modal");
+  if (reload) loadBoard(board.cmp.current_id);
+});
+$("#bug-confirm").addEventListener("change", e => { $("#bug-submit").disabled = bugDone || !e.target.checked; });
 $("#bug-submit").addEventListener("click", async () => {
-  if (!bugPreview || !$("#bug-confirm").checked) return;
-  $("#bug-submit").disabled = true;
+  if (!bugPreview || bugDone || !$("#bug-confirm").checked) return;
+  const btn = $("#bug-submit");
+  btn.disabled = true;
   $("#bug-msg").className = "auto-msg"; $("#bug-msg").textContent = "등록 중…";
+  let res;
   try {
     // 미리보기에서 서버가 돌려준 값을 그대로 보낸다 — 입력칸을 다시 읽지 않는다.
-    const res = await post("/api/redmine_issue", {
+    res = await post("/api/redmine_issue", {
       project_id: bugPreview.project_id, subject: bugPreview.subject, description: bugPreview.description,
       tracker: bugPreview.tracker, confirm_token: bugPreview.confirm_token, confirmed: true,
     });
-    await post("/api/auto/links", { suite, key: bugKey, issue_id: res.id, url: res.url });
-    $("#bug-msg").className = "auto-msg ok"; $("#bug-msg").textContent = `등록됨: #${res.id}`;
-    setTimeout(() => { $("#bug-modal").hidden = true; loadBoard(board.cmp.current_id); }, 700);
   } catch (err){
     $("#bug-msg").className = "auto-msg err"; $("#bug-msg").textContent = "등록 실패: " + err.message;
-    $("#bug-submit").disabled = !$("#bug-confirm").checked;
+    btn.disabled = !$("#bug-confirm").checked;
+    return;
+  }
+  // 여기부터는 결함이 이미 만들어졌다 — 무슨 일이 있어도 다시 등록하게 두지 않는다.
+  bugDone = true; bugPreview = null; btn.disabled = true;
+  try {
+    await post("/api/auto/links", { suite, key: bugKey, issue_id: res.id });
+    $("#bug-msg").className = "auto-msg ok"; $("#bug-msg").textContent = `등록됨: #${res.id}`;
+    setTimeout(() => $("#bug-cancel").click(), 700);
+  } catch (err){
+    $("#bug-msg").className = "auto-msg err";
+    $("#bug-msg").textContent = `결함 #${res.id} 은 등록됐지만 TC 연결을 저장하지 못했습니다(${err.message}). 다시 등록하지 마세요.`;
   }
 });
 
@@ -379,28 +456,38 @@ $("#up-form").addEventListener("submit", async e => {
     $("#up-msg").className = "auto-msg err"; $("#up-msg").textContent = "실패: " + err.message;
   } finally { $("#up-submit").disabled = false; }
 });
-$("#suite-pick").addEventListener("change", e => { suite = e.target.value; loadBoard(); });
-$("#flaky-window").addEventListener("change", () => loadBoard(board.cmp && board.cmp.current_id));
+$("#suite-pick").addEventListener("change", e => { suite = e.target.value; loadBoard().catch(err => toast("불러오지 못했습니다: " + err.message)); });
+$("#flaky-window").addEventListener("change", () => loadBoard(board.cmp && board.cmp.current_id).catch(err => toast("불러오지 못했습니다: " + err.message)));
 
-document.addEventListener("click", async e => {
+const holdAsk = key => askReason("판정 보류", keyName(key), "자동화가 통과해도 이 TC 는 Blocked 로 셉니다. 무엇을 기다리는지 적어 두세요 — 사유 없는 보류는 아무도 풀지 않습니다.", "예: 기획 답변 대기(알림 문구 확정 전)",
+  async reason => { await post("/api/auto/holds", { suite, key, reason }); $("#hold-key").value = ""; await loadBoard(board.cmp.current_id); });
+$("#hold-add").addEventListener("click", () => {
+  const key = $("#hold-key").value.trim();
+  if (!key) return toast("보류할 TC 를 고르세요.");
+  if (!(board.cmp.keys || []).includes(key)) return toast("이 실행에 없는 TC 입니다 — 목록에서 고르세요.");
+  holdAsk(key);
+});
+
+// 오류는 화면 맨 위가 아니라 화면 아래 알림으로 — 지금 보는 위치에서 바로 보이게
+document.addEventListener("click", e => {
   const btn = e.target.closest("button[data-act]");
   if (!btn) return;
   const { act, key, run } = btn.dataset;
   const current = board.cmp && board.cmp.current_id;
   const invalidUrl = id => `/api/auto/runs/${encodeURIComponent(id)}/invalid`;
-  try {
-    if (act === "cmp") await loadBoard(run);
-    else if (act === "bug") await openBug(key);
-    else if (act === "hold") askReason("판정 보류", keyName(key), "자동화가 통과해도 이 TC 는 Blocked 로 셉니다. 무엇을 기다리는지 적어 두세요 — 사유 없는 보류는 아무도 풀지 않습니다.", "예: 기획 답변 대기(알림 문구 확정 전)",
-      async reason => { await post("/api/auto/holds", { suite, key, reason }); await loadBoard(current); });
-    else if (act === "unhold"){ await post("/api/auto/holds/delete", { suite, key }); await loadBoard(current); }
-    else if (act === "invalid") askReason("무효 표시", btn.closest("tr").dataset.name, "이 실행을 비교 기준과 불안정 TC 계산에서 뺍니다. 결과 파일은 지워지지 않습니다.", "예: 스테이징 서버 배포 중",
-      async reason => { await post(invalidUrl(run), { suite, invalid: true, reason }); await loadBoard(current); });
-    else if (act === "valid"){ await post(invalidUrl(run), { suite, invalid: false }); await loadBoard(current); }
-    else if (act === "auto"){ await post(invalidUrl(run), { suite, invalid: null }); await loadBoard(current); }
-  } catch (err){
-    $("#up-msg").className = "auto-msg err"; $("#up-msg").textContent = "실패: " + err.message;
-  }
+  busy(btn, async () => {
+    try {
+      if (act === "cmp") await loadBoard(run);
+      else if (act === "bug") await openBug(key);
+      else if (act === "hold") holdAsk(key);
+      else if (act === "unhold"){ await post("/api/auto/holds/delete", { suite, key }); await loadBoard(current); }
+      else if (act === "unlink"){ await post("/api/auto/links/delete", { suite, key }); await loadBoard(current); }
+      else if (act === "invalid") askReason("무효 표시", btn.closest("tr").dataset.name, "이 실행을 비교 기준과 불안정 TC 계산에서 뺍니다. 결과 파일은 지워지지 않습니다.", "예: 스테이징 서버 배포 중",
+        async reason => { await post(invalidUrl(run), { suite, invalid: true, reason }); await loadBoard(current); });
+      else if (act === "valid"){ await post(invalidUrl(run), { suite, invalid: false }); await loadBoard(current); }
+      else if (act === "auto"){ await post(invalidUrl(run), { suite, invalid: null }); await loadBoard(current); }
+    } catch (err){ toast("실패: " + err.message); }
+  });
 });
 
 syncThemeLabel();
